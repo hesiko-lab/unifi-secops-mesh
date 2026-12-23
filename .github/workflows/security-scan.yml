@@ -1,0 +1,135 @@
+name: Agentic Defence Security Scan
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  gitleaks:
+    name: Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+
+  semgrep:
+    name: Static Code Analysis (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/secrets
+            p/python
+
+  bandit:
+    name: Python Security Scan (Bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Bandit (High Severity)
+        run: |
+          if find . -type f -name '*.py' -not -path './.git/*' | grep -q .; then
+            python -m pip install --no-cache-dir bandit
+            bandit -r . -x ./.git,./_local_archive,./__pycache__,./.venv,./venv -lll
+          else
+            echo "No Python files detected; skipping Bandit."
+          fi
+
+  dependency-audit:
+    name: Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Audit Python dependencies (pip-audit)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          req_files=(requirements*.txt)
+          if [ ${#req_files[@]} -gt 0 ]; then
+            python -m pip install --no-cache-dir pip-audit
+            for req in "${req_files[@]}"; do
+              echo "Auditing ${req}..."
+              pip-audit -r "$req"
+            done
+          else
+            echo "No requirements*.txt found; skipping pip-audit."
+          fi
+
+      - name: Audit Node dependencies (npm / pnpm)
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high
+          fi
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm audit --audit-level high
+          fi
+          if [ ! -f package-lock.json ] && [ ! -f pnpm-lock.yaml ]; then
+            echo "No Node lockfiles found; skipping npm/pnpm audit."
+          fi
+
+  notify-failure:
+    name: Notify HA Defence Hub on Failure
+    needs: [ gitleaks, semgrep, bandit, dependency-audit ]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch alert to Home Assistant Defence Hub
+        shell: bash
+        env:
+          HA_DEFENCE_WEBHOOK_URL: ${{ secrets.HA_DEFENCE_WEBHOOK_URL }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${HA_DEFENCE_WEBHOOK_URL:-}" ]; then
+            echo "HA_DEFENCE_WEBHOOK_URL is not configured; skipping webhook notification."
+            exit 0
+          fi
+          PROJECT="${REPO_NAME:-${GITHUB_REPOSITORY#*/}}"
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          PAYLOAD=$(jq -nc \
+            --arg project "$PROJECT" \
+            --arg summary "Security scan failed op ${BRANCH_NAME} (${SHORT_SHA}): controleer Gitleaks/Semgrep/Bandit/Dependencies." \
+            --arg run_url "$RUN_URL" \
+            '{project: $project, severity: "HIGH", source: "github-actions", summary: $summary, run_url: $run_url}')
+          curl -sf -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$HA_DEFENCE_WEBHOOK_URL"

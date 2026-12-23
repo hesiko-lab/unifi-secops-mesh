@@ -1,0 +1,81 @@
+name: DLP & Anonymity Guard
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  dlp-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan for PII, personal domains, and credentials
+        run: |
+          python3 - <<'EOF'
+          import hashlib, pathlib, re, sys
+
+          PATTERNS = [
+              (r'\bghp_[A-Za-z0-9]{20,}\b', 'GitHub PAT'),
+              (r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', 'GitHub Fine-grained PAT'),
+              (r'\bsk-[A-Za-z0-9]{20,}\b', 'API secret key'),
+              (r'UNIFI_API_KEY=(?!your_)[A-Za-z0-9_-]{15,}', 'Hardcoded UniFi API Key'),
+          ]
+
+          SALT = "hesiko-dlp-v1:"
+          TARGET_LENGTHS = (5, 6, 8, 9, 11, 14, 19)
+          BLOCKED_HASHES = {
+              "9accbcde98f1413807bbf099e1a9fb53957c44a4d34d36678727236905003d15",
+              "238643d7a9b8eeaf30cc3a019897f6c5ea57ab5aaf25073e3bdf069bec658ea5",
+              "66546b5dcda9601ed178d71dde940d36ed9d91609db5f7c1bbfdecf32048ff39",
+              "a52bbde47bddd5b9ff43f32a9a4e08d50b8b418846be2610937c1426336b49fd",
+              "f7a8c7fbaf28798852393793b4c778f31a8aca325bfb747fce4e959bd5ad80ec",
+              "92b11de8c8eb104b0b3686baa84cedbd658ac2178d8109dbc7c268eed463c8d7",
+              "36e8d7093f08097b291b3d27c1d755e245454bbaa157a7f7e0507cbb14ba7e93",
+              "fed02faa6b13e0934c81efce312ebbc664ebdac5d7d823447b9763ee71957022",
+              "acde0c1bc99bf04f90367ccf9d05a23e0ef91580b624dd09d3cc0ec3d14b9b49",
+              "f8675ba94d56dd523dfd7cf1c30937e605155172243b8300b53bee5a9d43d3e6",
+          }
+
+          violations = []
+          for path in pathlib.Path('.').rglob('*'):
+              if not path.is_file() or '.git' in path.parts:
+                  continue
+              if path.name == 'dlp-guard.yml' or path.parts[0] in ('_local_archive', '__pycache__') or path.name == 'audit_data.json':
+                  continue
+              try:
+                  text = path.read_text(encoding='utf-8', errors='ignore')
+              except Exception:
+                  continue
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for pattern, label in PATTERNS:
+                      if re.search(pattern, line, re.IGNORECASE):
+                          violations.append(f"{path}:{lineno}: [{label}]")
+                  low = line.lower()
+                  n = len(low)
+                  matched_hash = False
+                  for length in TARGET_LENGTHS:
+                      if n < length:
+                          continue
+                      for idx in range(n - length + 1):
+                          digest = hashlib.sha256((SALT + low[idx:idx + length]).encode('utf-8')).hexdigest()
+                          if digest in BLOCKED_HASHES:
+                              violations.append(f"{path}:{lineno}: [Blocked personal/internal identifier]")
+                              matched_hash = True
+                              break
+                      if matched_hash:
+                          break
+
+          if violations:
+              print("❌ DLP VIOLATIONS DETECTED:")
+              for v in violations:
+                  print("  -", v)
+              sys.exit(1)
+          print("✅ DLP Guard passed: zero PII or secret patterns found.")
+          EOF
